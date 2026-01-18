@@ -1,44 +1,55 @@
-from collections import namedtuple
-from token import OP
-from typing import Any, List, Optional, Tuple, Dict, Union, cast
+import abc
 import argparse
-import requests
+import functools
 import json
-import sys
+import logging
+import multiprocessing
 import os
+import signal
+import sys
+import time
+import traceback
+from collections import namedtuple
+from concurrent.futures import Future, ProcessPoolExecutor, as_completed, wait
+from token import OP
+from typing import Any, Dict, List, Optional, Tuple, Union, cast
+
+import numpy as np
+import requests
 
 from .seismic_cube import DISeismicCube
 from .seismic_line import DISeismicLine
 from .session import DISession
-import logging
-import abc
-import numpy as np
-import multiprocessing
-import signal
-import functools
-import time
-import traceback
-
-from concurrent.futures import ProcessPoolExecutor, wait, Future, as_completed
-
 
 LOG = logging.getLogger(__name__)
 MAX_TRIES = 3
 
-class JobDescription(namedtuple("JobDescription", ["job_id", "project_id", "token", "server_url"])):
+
+class JobDescription(
+    namedtuple("JobDescription", ["job_id", "project_id", "token", "server_url"])
+):
     __slots__ = ()
+
 
 class Frag(namedtuple("Frag", "no_i span_i no_x span_x")):
     __slots__ = ()
 
-class Context(namedtuple("Context", "in_cube_params in_line_params out_cube_params out_line_params")):
+
+class Context(
+    namedtuple(
+        "Context", "in_cube_params in_line_params out_cube_params out_line_params"
+    )
+):
     __slots__ = ()
+
 
 class ProcessCParams(namedtuple("ProcessCParams", "c_in c_out frag")):
     __slots__ = ()
 
+
 class ProcessLParams(namedtuple("ProcessLParams", "nm, p_in, p_out")):
     __slots__ = ()
+
 
 def parse_args() -> JobDescription:
     parser = argparse.ArgumentParser()
@@ -59,6 +70,7 @@ def children_sigterm_handler(signum, frame):
     LOG.debug(f"Signal caught in child {signum}")
     sys.exit(signum)
 
+
 def main_sigint_handler_with_exec(executor: ProcessPoolExecutor, signum, frame):
     LOG.info(f"Caught signal {signum} in main process")
     if executor:
@@ -70,20 +82,21 @@ def main_sigint_handler_with_exec(executor: ProcessPoolExecutor, signum, frame):
     print("after killing subprocesses")
     os._exit(signum)
 
+
 def init_process():
     LOG.debug(f"Signals reset in child process {os.getpid()}")
     signal.signal(signal.SIGTERM, children_sigterm_handler)
     signal.signal(signal.SIGINT, children_sigterm_handler)
- 
+
 
 def enlarge_fragment(frag: Frag, marg: int) -> Frag:
     no_i_f = frag.no_i - marg
-    span_i_f = frag.span_i + 2*marg
+    span_i_f = frag.span_i + 2 * marg
     if no_i_f < 0:
         span_i_f = frag.span_i + (marg + no_i_f) + marg
         no_i_f = 0
     no_x_f = frag.no_x - marg
-    span_x_f = frag.span_x + 2*marg
+    span_x_f = frag.span_x + 2 * marg
     if no_x_f < 0:
         span_x_f = frag.span_x + (marg + no_x_f) + marg
         no_x_f = 0
@@ -91,7 +104,6 @@ def enlarge_fragment(frag: Frag, marg: int) -> Frag:
 
 
 class DiApp(metaclass=abc.ABCMeta):
-
     def __init__(self) -> None:
         descr = parse_args()
         self.job_id = descr.job_id
@@ -112,8 +124,12 @@ class DiApp(metaclass=abc.ABCMeta):
         if self._description is None:
             with requests.get(f"{self.url}/jobs/info/{self.job_id}/") as resp:
                 if resp.status_code != 200:
-                    LOG.error(f"unable to get job description from {self.url} for {self.job_id}")
-                    raise RuntimeError(f"unable to get job description from {self.url} for {self.job_id}")
+                    LOG.error(
+                        f"unable to get job description from {self.url} for {self.job_id}"
+                    )
+                    raise RuntimeError(
+                        f"unable to get job description from {self.url} for {self.job_id}"
+                    )
                 resp_j = json.loads(resp.content)
                 self._description = resp_j["job_description"]
         return self._description
@@ -129,12 +145,18 @@ class DiApp(metaclass=abc.ABCMeta):
     def n_processes(self):
         if self._n_processes == 0:
             default_n_proceses = min(multiprocessing.cpu_count(), 8)
-            self._n_processes = self.description.get("Threads Count", default_n_proceses)
+            self._n_processes = self.description.get(
+                "Threads Count", default_n_proceses
+            )
         return self._n_processes
 
-    @staticmethod        
-    def wrong_output_formats(in_arrays: Tuple[np.ndarray], out_arrays: Tuple[np.ndarray]):
-        in_array = in_arrays[0] # !!! TBD: we should check if all input formats are same
+    @staticmethod
+    def wrong_output_formats(
+        in_arrays: Tuple[np.ndarray], out_arrays: Tuple[np.ndarray]
+    ):
+        in_array = in_arrays[
+            0
+        ]  # !!! TBD: we should check if all input formats are same
         if not all(i.dtype == in_array.dtype for i in out_arrays):
             LOG.error(f"Wrong dtype {in_array.dtype} {[a.dtype for a in out_arrays]}")
             return True
@@ -145,16 +167,26 @@ class DiApp(metaclass=abc.ABCMeta):
         # TBD!!!: should check if number of samples (last number in shape) is correct!
 
     @abc.abstractmethod
-    def  compute(self, f_in: Tuple[np.ndarray], context: Context=Context(None, None, None, None)) -> Tuple:
+    def compute(
+        self,
+        f_in: Tuple[np.ndarray],
+        context: Context = Context(None, None, None, None),
+    ) -> Tuple:
         pass
 
-    def process_cube_data(self, task_id: int, params: ProcessCParams) -> Tuple[int, str]:
+    def process_cube_data(
+        self, task_id: int, params: ProcessCParams
+    ) -> Tuple[int, str]:
         raise NotImplementedError("processing cube data not implemented")
-    
-    def process_line_data(self, task_id: int, params: ProcessLParams) -> Tuple[int, str]:
+
+    def process_line_data(
+        self, task_id: int, params: ProcessLParams
+    ) -> Tuple[int, str]:
         raise NotImplementedError("processing line data not implemented")
 
-    def process_fragment(self, task_id, params: Union[ProcessCParams, ProcessLParams]) -> Tuple[int, str]:
+    def process_fragment(
+        self, task_id, params: Union[ProcessCParams, ProcessLParams]
+    ) -> Tuple[int, str]:
         try:
             if issubclass(type(params), ProcessCParams):
                 return self.process_cube_data(task_id, cast(ProcessCParams, params))
@@ -171,19 +203,30 @@ class DiApp(metaclass=abc.ABCMeta):
         url = f"{self.url}/jobs/progress/{self.job_id}/"
         body = json.dumps({"stage": stage, "progress": progress}).encode("utf8")
         with requests.post(
-                    url, data=body, headers={"Content-Type": "application/json", "x-di-authorization": self.token}
-                ) as resp:
+            url,
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "x-di-authorization": self.token,
+            },
+        ) as resp:
             if resp.status_code != 200:
-                LOG.error("Failed to set progress for job, response code %s", resp.status_code)
-                raise RuntimeError(f"Failed to set progress for job, response code {resp.status_code}")
+                LOG.error(
+                    "Failed to set progress for job, response code %s", resp.status_code
+                )
+                raise RuntimeError(
+                    f"Failed to set progress for job, response code {resp.status_code}"
+                )
 
     def completion_callback(self, iterable):
         self.completed_frags += 1
-        LOG.debug(f"Completion: {self.completed_frags*100 // self.total_frags}")
-        self.log_progress("calculation", self.completed_frags*100 // self.total_frags)
+        LOG.debug(f"Completion: {self.completed_frags * 100 // self.total_frags}")
+        self.log_progress("calculation", self.completed_frags * 100 // self.total_frags)
 
     @abc.abstractmethod
-    def generate_process_arguments(self) -> Dict[int, Union[ProcessCParams, ProcessLParams]]:
+    def generate_process_arguments(
+        self,
+    ) -> Dict[int, Union[ProcessCParams, ProcessLParams]]:
         return {}
 
     def run(self):
@@ -191,10 +234,12 @@ class DiApp(metaclass=abc.ABCMeta):
         LOG.debug(f"job {self.job_id} starting")
 
         t_start = time.perf_counter()
-        
+
         run_args = self.generate_process_arguments()
 
-        with ProcessPoolExecutor(max_workers=self.n_processes, initializer=init_process) as executor:
+        with ProcessPoolExecutor(
+            max_workers=self.n_processes, initializer=init_process
+        ) as executor:
             LOG.info(f"Executor created, size: {self.n_processes}")
 
             handlr = functools.partial(main_sigint_handler_with_exec, executor)
@@ -209,7 +254,9 @@ class DiApp(metaclass=abc.ABCMeta):
                     f = executor.submit(self.process_fragment, *i)
                     futures.append(f)
 
-                LOG.debug(f"Waiting for completion of {len(futures)} futures in {loop_number=}")
+                LOG.debug(
+                    f"Waiting for completion of {len(futures)} futures in {loop_number=}"
+                )
                 for future in as_completed(futures):
                     try:
                         res = future.result()
@@ -218,27 +265,35 @@ class DiApp(metaclass=abc.ABCMeta):
                         self.completion_callback(None)
                     except RuntimeError as ex:
                         LOG.error(f"Task failed, no restart: {type(ex)} {ex}")
-                        LOG.error(f"Exception {type(ex)}: Failed job id: {ex.args[0]} params: {run_args[ex.args[0]]}")
+                        LOG.error(
+                            f"Exception {type(ex)}: Failed job id: {ex.args[0]} params: {run_args[ex.args[0]]}"
+                        )
                         del run_args[ex.args[0]]
-                        res_final.append((ex.args[0], f"Exception final: {type(ex)} {ex}"))
+                        res_final.append(
+                            (ex.args[0], f"Exception final: {type(ex)} {ex}")
+                        )
                         self.completion_callback(None)
                     except Exception as ex:
                         LOG.debug(f"Exception for resubmit: {type(ex)} {ex}")
-                        LOG.debug(f"Exception {type(ex)}: Failed job id: {ex.args[0]} params: {run_args[ex.args[0]]}")
+                        LOG.debug(
+                            f"Exception {type(ex)}: Failed job id: {ex.args[0]} params: {run_args[ex.args[0]]}"
+                        )
 
         t_end = time.perf_counter()
         if run_args:
             LOG.error(f"Still not computed after {MAX_TRIES} tries: {run_args}")
-        LOG.info(f"Finished in {t_end-t_start} sec")
+        LOG.info(f"Finished in {t_end - t_start} sec")
         return res_final
 
     def report(self):
         """Reports current job's parameters"""
         LOG.info(f"Job parameters: {self.description}")
 
-class DiAppSeismic3D(DiApp):
 
-    def __init__(self, in_name_par: str, out_name_par: str, out_names: List[str]) -> None:
+class DiAppSeismic3D(DiApp):
+    def __init__(
+        self, in_name_par: str, out_name_par: str, out_names: List[str]
+    ) -> None:
         super().__init__()
         self.in_name_par = in_name_par
         self.out_names = out_names
@@ -257,7 +312,9 @@ class DiAppSeismic3D(DiApp):
         for result_name in self.out_names:
             name = self.description[self.out_name_par]
             name2 = self.__class__.__name__ + f" ({result_name})"
-            c_out = self.session.create_cube_writer_as_other(cube_in, name, name2, **self.out_data_params)
+            c_out = self.session.create_cube_writer_as_other(
+                cube_in, name, name2, **self.out_data_params
+            )
             res.append(c_out)
         return res
 
@@ -267,7 +324,9 @@ class DiAppSeismic3D(DiApp):
         grid = c.generate_fragments_grid_incr(incr_i, incr_x)
         return grid
 
-    def process_cube_data(self, task_id: int, params: ProcessCParams) -> Tuple[int, str]:
+    def process_cube_data(
+        self, task_id: int, params: ProcessCParams
+    ) -> Tuple[int, str]:
         def output_frag_if_not_none(w_out, f_out, f_coords):
             if w_out:
                 w_out.write_fragment(f_coords[0], f_coords[2], f_out)
@@ -277,12 +336,19 @@ class DiAppSeismic3D(DiApp):
             LOG.debug(f"Skipped: {task_id} {params.frag}")
             return task_id, "SKIP"
         out_cube_params = params.c_out[0]._get_info() if len(params.c_out) else None
-        context = Context(in_cube_params=params.c_in._get_info(), in_line_params=None, out_cube_params=out_cube_params, out_line_params=None)
+        context = Context(
+            in_cube_params=params.c_in._get_info(),
+            in_line_params=None,
+            out_cube_params=out_cube_params,
+            out_line_params=None,
+        )
         context.in_cube_params["chunk"] = params.frag
         f_out = self.compute((tmp_f,), context=context)
         if DiApp.wrong_output_formats((tmp_f,), f_out):
-            raise RuntimeError(f"Wrong output array format: shape or dtype do not coincide with input")
-        for w,f in zip(params.c_out, f_out):
+            raise RuntimeError(
+                f"Wrong output array format: shape or dtype do not coincide with input"
+            )
+        for w, f in zip(params.c_out, f_out):
             output_frag_if_not_none(w, f, params.frag)
         LOG.debug(f"Processed {task_id} {params.frag}")
         return task_id, "OK"
@@ -290,7 +356,7 @@ class DiAppSeismic3D(DiApp):
     def generate_process_arguments(self) -> Dict[int, ProcessCParams]:
         c = self.open_input_dataset()
         self.cube_in = c
-        
+
         w_out = self.create_output_datasets(c)
 
         grid = self.generate_optimal_grid(c)
@@ -301,10 +367,13 @@ class DiAppSeismic3D(DiApp):
         run_args = {i[0]: ProcessCParams(c, w_out, i[1]) for i in enum_grid}
         return run_args
 
+
 class DiAppSeismic3DMultiple(DiApp):
-    """This class launches calculations on multiple input data belonging to the same geometry.
-    """
-    def __init__(self, in_name_par: str, out_name_par: str, out_names: List[str]) -> None:
+    """This class launches calculations on multiple input data belonging to the same geometry."""
+
+    def __init__(
+        self, in_name_par: str, out_name_par: str, out_names: List[str]
+    ) -> None:
         super().__init__()
         self.in_name_par = in_name_par
         self.out_names = out_names
@@ -322,13 +391,20 @@ class DiAppSeismic3DMultiple(DiApp):
                 LOG.debug(f"Skipped: {task_id} {params.frag}")
                 return task_id, "SKIP"
         out_cube_params = params.c_out[0]._get_info() if len(params.c_out) else None
-        context = Context(in_cube_params=params.c_in[0]._get_info(), in_line_params=None, out_cube_params=out_cube_params, out_line_params=None)
+        context = Context(
+            in_cube_params=params.c_in[0]._get_info(),
+            in_line_params=None,
+            out_cube_params=out_cube_params,
+            out_line_params=None,
+        )
         context.in_cube_params["chunk"] = params.frag
         f_out = ()
         f_out = self.compute(tmp_f, context=context)
         if DiApp.wrong_output_formats(tmp_f, f_out):
-            raise RuntimeError(f"Wrong output array format: shape or dtype do not coinside with input")
-        for w,f in zip(params.c_out, f_out):
+            raise RuntimeError(
+                f"Wrong output array format: shape or dtype do not coinside with input"
+            )
+        for w, f in zip(params.c_out, f_out):
             output_frag_if_not_none(w, f, params.frag)
         LOG.debug(f"Processed {task_id} {params.frag}")
         return task_id, "OK"
@@ -343,13 +419,21 @@ class DiAppSeismic3DMultiple(DiApp):
         c0 = cubes[0]
         for c in cubes:
             if c.time_step != c0.time_step:
-                raise RuntimeError("Time axis parameters of the input cubes do not coincide")
+                raise RuntimeError(
+                    "Time axis parameters of the input cubes do not coincide"
+                )
             if c.n_samples != c0.n_samples:
-                raise RuntimeError("Time axis parameters of the input cubes do not coincide")
+                raise RuntimeError(
+                    "Time axis parameters of the input cubes do not coincide"
+                )
             if c.data_start != c0.data_start:
-                raise RuntimeError("Time axis parameters of the input cubes do not coincide")
+                raise RuntimeError(
+                    "Time axis parameters of the input cubes do not coincide"
+                )
             if c.domain != c0.domain:
-                raise RuntimeError("Time axis parameters of the input cubes do not coincide")
+                raise RuntimeError(
+                    "Time axis parameters of the input cubes do not coincide"
+                )
         LOG.debug(f"{cubes=}")
         return cubes
 
@@ -359,13 +443,14 @@ class DiAppSeismic3DMultiple(DiApp):
         for result_name in self.out_names:
             name = self.description[self.out_name_par]
             name2 = self.__class__.__name__ + f" ({result_name})"
-            c_out = self.session.create_cube_writer_as_other(cube_in, name, name2, **self.out_data_params)
+            c_out = self.session.create_cube_writer_as_other(
+                cube_in, name, name2, **self.out_data_params
+            )
             res.append(c_out)
         return res
 
     def generate_optimal_grid(self):
-        """Currently the first cube in the input dataset is used to generate fragmens grig.
-        """
+        """Currently the first cube in the input dataset is used to generate fragmens grig."""
         incr_i = 64
         incr_x = 64
         c = self.cubes_in[0]
@@ -375,7 +460,7 @@ class DiAppSeismic3DMultiple(DiApp):
     def generate_process_arguments(self) -> Dict[int, ProcessCParams]:
         cubes_in = self.open_input_datasets()
         self.cubes_in = cubes_in
-        
+
         w_out = self.create_output_datasets()
         grid = self.generate_optimal_grid()
         LOG.debug(f"{grid=}")
@@ -386,10 +471,18 @@ class DiAppSeismic3DMultiple(DiApp):
         run_args = {i[0]: ProcessCParams(cubes_in, w_out, i[1]) for i in enum_grid}
         return run_args
 
+
 class DiAppSeismic3D2D(DiApp):
     """Process 3D cube and multiple seismic lines"""
 
-    def __init__(self, in_name_par: str, in_line_geometries_par: str, in_line_names_par: str, out_name_par: str, out_names: List[str]) -> None:
+    def __init__(
+        self,
+        in_name_par: str,
+        in_line_geometries_par: str,
+        in_line_names_par: str,
+        out_name_par: str,
+        out_names: List[str],
+    ) -> None:
         super().__init__()
         self.in_name_par = in_name_par
         self.in_line_geometries_par = in_line_geometries_par
@@ -400,11 +493,12 @@ class DiAppSeismic3D2D(DiApp):
         self.lines_in = []
         # self.out_data_params = {}
 
-    def process_cube_data(self, task_id: int, params: ProcessCParams) -> Tuple[int, str]:
+    def process_cube_data(
+        self, task_id: int, params: ProcessCParams
+    ) -> Tuple[int, str]:
         def output_frag_if_not_none(w_out, f_out, f_coords):
             if w_out:
                 w_out.write_fragment(f_coords[0], f_coords[2], f_out)
-
 
         frag_i = Frag(*params.frag)
         frag_e = enlarge_fragment(Frag(*params.frag), self.margin)
@@ -414,18 +508,31 @@ class DiAppSeismic3D2D(DiApp):
             LOG.debug(f"Skipped: {task_id} {frag_e=} {params.frag=}")
             return task_id, "SKIP"
         out_cube_params = params.c_out[0]._get_info() if len(params.c_out) else None
-        context = Context(in_cube_params=params.c_in._get_info(), in_line_params=None, out_cube_params=out_cube_params, out_line_params=None)
+        context = Context(
+            in_cube_params=params.c_in._get_info(),
+            in_line_params=None,
+            out_cube_params=out_cube_params,
+            out_line_params=None,
+        )
         context.in_cube_params["chunk"] = params.frag
         f_out = self.compute((tmp_f,), context=context)
         if DiApp.wrong_output_formats((tmp_f,), f_out):
-            raise RuntimeError(f"Wrong output array format: shape or dtype do not coincide with input")
-        for w,f in zip(params.c_out, f_out):
-            ar_out = f[frag_i.no_i-frag_e.no_i:frag_e.span_i-self.margin, frag_i.no_x-frag_e.no_x:frag_e.span_x-self.margin,:]
+            raise RuntimeError(
+                f"Wrong output array format: shape or dtype do not coincide with input"
+            )
+        for w, f in zip(params.c_out, f_out):
+            ar_out = f[
+                frag_i.no_i - frag_e.no_i : frag_e.span_i - self.margin,
+                frag_i.no_x - frag_e.no_x : frag_e.span_x - self.margin,
+                :,
+            ]
             output_frag_if_not_none(w, ar_out, params.frag)
         LOG.debug(f"Processed {task_id} {frag_e=} {params.frag=}")
         return task_id, "OK"
 
-    def process_line_data(self, task_id: int, params: ProcessLParams) -> Tuple[int, str]:
+    def process_line_data(
+        self, task_id: int, params: ProcessLParams
+    ) -> Tuple[int, str]:
         def output_frag_if_not_none(w_out, f_out):
             if w_out:
                 w_out.write_data(f_out)
@@ -435,15 +542,21 @@ class DiAppSeismic3D2D(DiApp):
             LOG.debug(f"Skipped: {params.nm}")
             return task_id, "SKIP"
         out_line_params = params.p_out[0]._get_info() if len(params.p_out) else None
-        context = Context(in_cube_params=None, in_line_params=params.p_in._get_info(), out_cube_params=None, out_line_params=out_line_params)
+        context = Context(
+            in_cube_params=None,
+            in_line_params=params.p_in._get_info(),
+            out_cube_params=None,
+            out_line_params=out_line_params,
+        )
         f_out = self.compute((tmp_f,), context=context)
         if DiApp.wrong_output_formats((tmp_f,), f_out):
-            raise RuntimeError(f"Wrong output array format: shape or dtype do not coincide with input")
-        for w,f in zip(params.p_out, f_out):
+            raise RuntimeError(
+                f"Wrong output array format: shape or dtype do not coincide with input"
+            )
+        for w, f in zip(params.p_out, f_out):
             output_frag_if_not_none(w, f)
         LOG.debug(f"Processed {params.nm}")
         return task_id, "OK"
-
 
     def open_input_dataset(self):
         if len(self.description[self.in_name_par]) == 0:
@@ -458,7 +571,9 @@ class DiAppSeismic3D2D(DiApp):
         for result_name in self.out_names:
             name = self.description[self.out_name_par]
             name2 = self.__class__.__name__ + f" ({result_name})"
-            c_out = self.session.create_cube_writer_as_other(cube_in, name, name2, **self.out_data_params)
+            c_out = self.session.create_cube_writer_as_other(
+                cube_in, name, name2, **self.out_data_params
+            )
             res.append(c_out)
         return res
 
@@ -466,7 +581,7 @@ class DiAppSeismic3D2D(DiApp):
         # names = [i.split("\n") for i in self.description[self.in_line_names_par]]
         geometries = self.description[self.in_line_geometries_par]
         line_data_names = self.description[self.in_line_names_par]
-        names = [(g,*n.split("\n")) for g in geometries for n in line_data_names]
+        names = [(g, *n.split("\n")) for g in geometries for n in line_data_names]
         # Input profiles names are [geom, name, name2]
         return [self.session.get_line(n[0], n[1], n[2]) for n in names]
 
@@ -477,7 +592,9 @@ class DiAppSeismic3D2D(DiApp):
             for result_name in self.out_names:
                 name = self.description[self.out_name_par] + f" ({p_in.name})"
                 name2 = self.__class__.__name__ + f" ({result_name})"
-                p_out = self.session.create_line_writer_as_other(p_in, name, name2, **self.out_data_params)
+                p_out = self.session.create_line_writer_as_other(
+                    p_in, name, name2, **self.out_data_params
+                )
                 res1.append(p_out)
             res.append(res1)
         return res
@@ -488,16 +605,16 @@ class DiAppSeismic3D2D(DiApp):
         grid = c.generate_fragments_grid_incr(incr_i, incr_x)
         return grid
 
-
-    def generate_process_arguments(self) -> Dict[int, Union[ProcessCParams, ProcessLParams]]:
+    def generate_process_arguments(
+        self,
+    ) -> Dict[int, Union[ProcessCParams, ProcessLParams]]:
         run_args: Dict[int, Union[ProcessCParams, ProcessLParams]] = {}
         c = self.open_input_dataset()
 
         if c:
             self.cube_in = c
-            
-            w_out = self.create_output_datasets(c)
 
+            w_out = self.create_output_datasets(c)
 
             grid = self.generate_optimal_grid(c)
             LOG.debug(f"{grid=}")
@@ -507,7 +624,10 @@ class DiAppSeismic3D2D(DiApp):
 
         self.lines_in = self.open_input_lines()
         output_lines = self.create_output_lines(self.lines_in)
-        run_args_lines = {i[0]: ProcessLParams(str(i[1][0]), i[1][0], i[1][1]) for i in enumerate(zip(self.lines_in, output_lines), len(run_args))}
+        run_args_lines = {
+            i[0]: ProcessLParams(str(i[1][0]), i[1][0], i[1][1])
+            for i in enumerate(zip(self.lines_in, output_lines), len(run_args))
+        }
         run_args.update(run_args_lines)
         self.total_frags = len(run_args)
         return run_args
